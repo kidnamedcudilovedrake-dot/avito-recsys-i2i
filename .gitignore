@@ -1,0 +1,7 @@
+data/
+work/
+bootcamp_w1_2027/
+catboost_info/
+__pycache__/
+*.pyc
+.DS_Store
