@@ -35,32 +35,52 @@ def score_and_top10_v6(
     ]
     df_enc = feats_df.with_columns(exprs)
 
-    X = np.empty((df_enc.height, len(feat_cols)), dtype=np.float32)
-    for j, c in enumerate(feat_cols):
-        X[:, j] = df_enc[c].to_numpy().astype(np.float32, copy=False)
-
-    dmat = xgb.DMatrix(X)
+    n_rows = df_enc.height
     active_names, active_weights = [], []
-    pred_cols = {}
     for name, w in zip(model_names, weights):
-        if w <= 0:
-            continue
-        active_names.append(name)
-        active_weights.append(w)
-        if name in xgb_models:
-            p = xgb_models[name].predict(dmat).astype(np.float32)
-            if name == "xgb_bin":
-                p = np.log(np.clip(p, 1e-6, 1 - 1e-6) / (1 - np.clip(p, 1e-6, 1 - 1e-6))).astype(np.float32)
-            pred_cols[name] = p
-        else:
-            pred_cols[name] = lgb_models[name].predict(X, num_threads=num_threads).astype(np.float32)
+        if w > 0:
+            active_names.append(name)
+            active_weights.append(w)
 
+    pred_cols = {name: np.empty(n_rows, dtype=np.float32) for name in active_names}
     cols_to_norm = list(active_names)
-    if pure_model is not None and pure_zero_w > 0:
-        pure_idx = [feat_cols.index(c) for c in pure_feat_cols]
-        dmat_p = xgb.DMatrix(X[:, pure_idx])
-        pred_cols["p_pure"] = pure_model.predict(dmat_p).astype(np.float32)
+    has_pure = pure_model is not None and pure_zero_w > 0
+    pure_idx = [feat_cols.index(c) for c in pure_feat_cols] if has_pure else []
+    if has_pure:
+        pred_cols["p_pure"] = np.empty(n_rows, dtype=np.float32)
         cols_to_norm.append("p_pure")
+
+    batch_size = 2_000_000
+    for start in range(0, n_rows, batch_size):
+        end = min(start + batch_size, n_rows)
+        sub = df_enc.slice(start, end - start)
+        X_b = np.empty((end - start, len(feat_cols)), dtype=np.float32)
+        for j, c in enumerate(feat_cols):
+            X_b[:, j] = sub[c].to_numpy().astype(np.float32, copy=False)
+
+        dmat = xgb.DMatrix(X_b)
+        for name in active_names:
+            if name in xgb_models:
+                p = xgb_models[name].predict(dmat).astype(np.float32)
+                if name == "xgb_bin":
+                    p = np.log(np.clip(p, 1e-6, 1 - 1e-6) / (1 - np.clip(p, 1e-6, 1 - 1e-6))).astype(np.float32)
+                pred_cols[name][start:end] = p
+        del dmat
+
+        if has_pure:
+            dmat_p = xgb.DMatrix(X_b[:, pure_idx])
+            pred_cols["p_pure"][start:end] = pure_model.predict(dmat_p).astype(np.float32)
+            del dmat_p
+
+        for name in active_names:
+            if name in lgb_models:
+                pred_cols[name][start:end] = lgb_models[name].predict(X_b, num_threads=num_threads).astype(np.float32)
+
+        del X_b, sub
+        gc.collect()
+
+    del df_enc
+    gc.collect()
 
     pred_df = pl.DataFrame({
         "request_id": feats_df["request_id"],
